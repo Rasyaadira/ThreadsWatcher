@@ -1,0 +1,15 @@
+[Unit]
+Description=Threads Keyword Alert Web Dashboard & Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/threads-keyword-alert
+EnvironmentFile=/opt/threads-keyword-alert/.env
+ExecStart=/opt/threads-keyword-alert/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 3000
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
