@@ -83,6 +83,10 @@ class Database:
                     include_keywords TEXT NOT NULL DEFAULT '',
                     exclude_keywords TEXT NOT NULL DEFAULT '',
                     require_link INTEGER NOT NULL DEFAULT 0,
+                    detect_price INTEGER NOT NULL DEFAULT 0,
+                    detect_spec INTEGER NOT NULL DEFAULT 0,
+                    detect_sale INTEGER NOT NULL DEFAULT 0,
+                    min_matches INTEGER NOT NULL DEFAULT 1,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     seeded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
@@ -113,6 +117,20 @@ class Database:
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, value),
                 )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(rules)").fetchall()
+            }
+            for col_name, col_def in (
+                ("detect_price", "INTEGER NOT NULL DEFAULT 0"),
+                ("detect_spec", "INTEGER NOT NULL DEFAULT 0"),
+                ("detect_sale", "INTEGER NOT NULL DEFAULT 0"),
+                ("min_matches", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE rules ADD COLUMN {col_name} {col_def}"
+                    )
             self._conn.commit()
 
     def get_settings(self) -> dict[str, Any]:
@@ -228,6 +246,10 @@ class Database:
             "include_keywords": row["include_keywords"],
             "exclude_keywords": row["exclude_keywords"],
             "require_link": bool(row["require_link"]),
+            "detect_price": bool(row["detect_price"]),
+            "detect_spec": bool(row["detect_spec"]),
+            "detect_sale": bool(row["detect_sale"]),
+            "min_matches": _clamp_int(row["min_matches"], 1, 1, 10),
             "enabled": bool(row["enabled"]),
             "seeded": bool(row["seeded"]),
             "created_at": row["created_at"],
@@ -257,24 +279,35 @@ class Database:
         include_keywords: str = "",
         exclude_keywords: str = "",
         require_link: bool = False,
+        detect_price: bool = False,
+        detect_spec: bool = False,
+        detect_sale: bool = False,
+        min_matches: int = 1,
     ) -> dict[str, Any]:
         """Insert a new keyword rule."""
         cleaned_query = query.strip()
         if not cleaned_query:
             raise ValueError("Query pencarian tidak boleh kosong.")
+        safe_min = _clamp_int(min_matches, 1, 1, 10)
         now = utc_now_iso()
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO rules (
-                    query, include_keywords, exclude_keywords, require_link, enabled, seeded, created_at
-                ) VALUES (?, ?, ?, ?, 1, 0, ?)
+                    query, include_keywords, exclude_keywords, require_link,
+                    detect_price, detect_spec, detect_sale, min_matches,
+                    enabled, seeded, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
                 """,
                 (
                     cleaned_query,
                     include_keywords.strip(),
                     exclude_keywords.strip(),
                     1 if require_link else 0,
+                    1 if detect_price else 0,
+                    1 if detect_spec else 0,
+                    1 if detect_sale else 0,
+                    safe_min,
                     now,
                 ),
             )

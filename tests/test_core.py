@@ -111,6 +111,171 @@ class TestMatcher(unittest.TestCase):
         ok, _ = matcher.matches_rule({"text": "ref", "post_time": None}, rule, max_post_age_min=30, now=now)
         self.assertTrue(ok)
 
+    def test_word_boundary_wildcard_and_regex(self) -> None:
+        rule_boundary = {
+            "query": "monitor",
+            "include_keywords": "ips, lg, 24\"",
+            "exclude_keywords": "*rusak*, /\\b(wtb|dicari)\\b/",
+            "require_link": False,
+        }
+        # 'tips' and 'lagi' must NOT match word-boundary tokens 'ips' or 'lg'
+        ok, reason = matcher.matches_rule(
+            {"text": "Tips lagi cari kerja 124\" nih"},
+            rule_boundary,
+            max_post_age_min=0,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "missing_include_keyword")
+
+        # '24"' and 'LG' must match case-insensitively
+        res = matcher.evaluate_rule(
+            {"text": 'Monitor LG 24" mulus'},
+            rule_boundary,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res["matched"])
+        self.assertEqual(res["signals"], ["lg", '24"'])
+
+        # Wildcard '*rusak*' matches 'kerusakan'
+        ok_excl, reason_excl = matcher.matches_rule(
+            {"text": "Monitor LG tanpa kerusakan"},
+            rule_boundary,
+            max_post_age_min=0,
+        )
+        self.assertFalse(ok_excl)
+        self.assertEqual(reason_excl, "excluded:*rusak*")
+
+        # Regex comma inside {1,3} must not split on comma
+        rule_regex = {
+            "query": "monitor",
+            "include_keywords": r"/\b\d{1,3}\s*hz\b/",
+            "exclude_keywords": "",
+            "require_link": False,
+        }
+        ok_rx, _ = matcher.matches_rule(
+            {"text": "Monitor 165 hz mantap"},
+            rule_regex,
+            max_post_age_min=0,
+        )
+        self.assertTrue(ok_rx)
+
+    def test_auto_detect_signals_and_min_matches(self) -> None:
+        rule = {
+            "query": "monitor",
+            "include_keywords": "",
+            "exclude_keywords": "wtb, dicari, rekomendasi",
+            "require_link": False,
+            "detect_spec": True,
+            "detect_price": True,
+            "detect_sale": True,
+            "min_matches": 2,
+        }
+        # Post with specs + condition WITHOUT 'WTS' or 'Rp'
+        res_no_price = matcher.evaluate_rule(
+            {"text": "Monitor Xiaomi G24 180Hz IPS FHD mulus pemakaian 2 bulan, minat dm"},
+            rule,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res_no_price["matched"])
+        self.assertGreaterEqual(len(res_no_price["signals"]), 5)
+        self.assertIn("180hz", res_no_price["signals"])
+        self.assertIn("ips", res_no_price["signals"])
+        self.assertIn("mulus", res_no_price["signals"])
+
+        # Post with spec + casual price (no 'Rp')
+        res_casual_price = matcher.evaluate_rule(
+            {"text": 'Monitor LG 24" 144Hz 1.4jt'},
+            rule,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res_casual_price["matched"])
+        self.assertIn("1.4jt", res_casual_price["signals"])
+
+        # General non-sale post must fail with insufficient_matches
+        res_general = matcher.evaluate_rule(
+            {"text": "Monitor situasi kantor hari ini aman terkendali"},
+            rule,
+            max_post_age_min=0,
+        )
+        self.assertFalse(res_general["matched"])
+        self.assertEqual(res_general["reason"], "insufficient_matches:0/2")
+
+        # '4K' must NOT be treated as a price signal
+        price_only_rule = {
+            "query": "monitor",
+            "include_keywords": "",
+            "exclude_keywords": "",
+            "require_link": False,
+            "detect_price": True,
+            "min_matches": 1,
+        }
+        res_4k = matcher.evaluate_rule({"text": "Wallpaper 4K gratis"}, price_only_rule, max_post_age_min=0)
+        self.assertFalse(res_4k["matched"])
+        res_850k = matcher.evaluate_rule({"text": "Monitor 850k nego"}, price_only_rule, max_post_age_min=0)
+        self.assertTrue(res_850k["matched"])
+        self.assertEqual(res_850k["signals"], ["850k"])
+
+    def test_universal_tokens_and_multiline_and_groups(self) -> None:
+        # 1. Universal tokens in include_keywords for general topics (promo/referral, job, goods)
+        promo_rule = {
+            "query": "claude",
+            "include_keywords": "referral, referal, pass\n@link, @persen, claim",
+            "exclude_keywords": "wtb",
+            "require_link": False,
+            "min_matches": 1,
+        }
+        # Only line 1 matches -> fails
+        ok_p1, reason_p1 = matcher.matches_rule(
+            {"text": "Ada yang punya claude referral?"},
+            promo_rule,
+            max_post_age_min=0,
+        )
+        self.assertFalse(ok_p1)
+        self.assertEqual(reason_p1, "missing_include_keyword")
+
+        # Both lines match -> passes with signals
+        res_p2 = matcher.evaluate_rule(
+            {"text": "Free Claude pass 100% gratis: https://claude.ai/referral/xyz"},
+            promo_rule,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res_p2["matched"])
+        self.assertIn("pass", res_p2["signals"])
+        self.assertIn("@link", res_p2["signals"])
+
+        # 2. General @harga + @satuan with min_matches=2 works for non-monitor items too (e.g. skincare/coffee/laptop)
+        general_rule = {
+            "query": "kopi",
+            "include_keywords": "@harga, @satuan, diskon, promo",
+            "exclude_keywords": "",
+            "require_link": False,
+            "min_matches": 2,
+        }
+        res_g1 = matcher.evaluate_rule(
+            {"text": "Kopi arabika 500gr cuma 85k"},
+            general_rule,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res_g1["matched"])
+        self.assertIn("500gr", res_g1["signals"])
+        self.assertIn("85k", res_g1["signals"])
+
+        # Only 1 token in include_keywords + min_matches=2 counts distinct hits within that pattern
+        unit_multi_rule = {
+            "query": "monitor",
+            "include_keywords": "@satuan",
+            "exclude_keywords": "",
+            "require_link": False,
+            "min_matches": 2,
+        }
+        res_u = matcher.evaluate_rule(
+            {"text": 'Monitor 24" 144Hz'},
+            unit_multi_rule,
+            max_post_age_min=0,
+        )
+        self.assertTrue(res_u["matched"])
+        self.assertEqual(res_u["signals"], ['24"', "144hz"])
+
 
 class TestDatabase(unittest.TestCase):
     def test_settings_token_preservation_and_clamping(self) -> None:
@@ -172,6 +337,53 @@ class TestDatabase(unittest.TestCase):
             finally:
                 database.close()
 
+    def test_legacy_rules_migration(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    query TEXT NOT NULL,
+                    include_keywords TEXT NOT NULL DEFAULT '',
+                    exclude_keywords TEXT NOT NULL DEFAULT '',
+                    require_link INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    seeded INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO rules (query, created_at) VALUES ('monitor', '2026-11-28T00:00:00+00:00');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            database = db_mod.Database(db_path)
+            try:
+                rules = database.list_rules()
+                self.assertEqual(len(rules), 1)
+                self.assertFalse(rules[0]["detect_price"])
+                self.assertFalse(rules[0]["detect_spec"])
+                self.assertFalse(rules[0]["detect_sale"])
+                self.assertEqual(rules[0]["min_matches"], 1)
+
+                smart = database.create_rule(
+                    "monitor",
+                    detect_price=True,
+                    detect_spec=True,
+                    detect_sale=True,
+                    min_matches=2,
+                )
+                self.assertTrue(smart["detect_price"])
+                self.assertTrue(smart["detect_spec"])
+                self.assertTrue(smart["detect_sale"])
+                self.assertEqual(smart["min_matches"], 2)
+            finally:
+                database.close()
+
 
 class TestNotifier(unittest.TestCase):
     def test_format_html_escapes_and_checks_url(self) -> None:
@@ -195,8 +407,10 @@ class TestNotifier(unittest.TestCase):
                 "url": "https://www.threads.com/@ani/post/XYZ",
             },
             "ref",
+            matched_signals=["144hz", "1.5jt", "<script>"],
         )
         self.assertIn('href="https://www.threads.com/@ani/post/XYZ"', msg_valid)
+        self.assertIn("144hz, 1.5jt, &lt;script&gt;", msg_valid)
 
     def test_send_telegram_success_and_error_redaction(self) -> None:
         class _FakeResp:
@@ -440,6 +654,44 @@ class TestAppIntegration(unittest.TestCase):
 
                 status, _ = req("DELETE", f"/api/rules/{rule_id}")
                 self.assertEqual(status, 200)
+
+                # Smart rule CRUD + simulate signal response
+                status, sr_raw = req(
+                    "POST",
+                    "/api/rules",
+                    {
+                        "query": "monitor",
+                        "exclude_keywords": "wtb",
+                        "detect_spec": True,
+                        "detect_price": True,
+                        "detect_sale": True,
+                        "min_matches": 2,
+                    },
+                )
+                self.assertEqual(status, 200)
+                smart_rule = json.loads(sr_raw)["rule"]
+                self.assertEqual(smart_rule["min_matches"], 2)
+                self.assertTrue(smart_rule["detect_spec"])
+
+                status, sim_smart_raw = req(
+                    "POST",
+                    "/api/simulate",
+                    {
+                        "author": "seller_mon",
+                        "text": "Monitor LG 24 inch IPS 144Hz 1.3jt mulus",
+                        "url": "https://www.threads.com/@seller_mon/post/MON1",
+                        "rule_id": smart_rule["id"],
+                        "send_telegram": False,
+                    },
+                )
+                self.assertEqual(status, 200)
+                sim_smart = json.loads(sim_smart_raw)
+                self.assertTrue(sim_smart["matched"])
+                self.assertIn("144hz", sim_smart["signals"])
+                self.assertIn("1.3jt", sim_smart["signals"])
+
+                status, _ = req("DELETE", f"/api/rules/{smart_rule['id']}")
+                self.assertEqual(status, 200)
             finally:
                 proc.terminate()
                 try:
@@ -555,6 +807,98 @@ class TestAppIntegration(unittest.TestCase):
                     self.assertEqual(database.get_status()["state"], "paused_auth_required")
                     self.assertEqual(len(sent_messages), 2)
                     self.assertIn("Dijeda", sent_messages[1])
+                finally:
+                    database.close()
+                    app_mod.db.close()
+
+    def test_multi_query_rule_scan_and_dedupe(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            temp_path = Path(tmp)
+            env_patch = {
+                "DATA_DIR": tmp,
+                "ADMIN_PASSWORD": "test-pass-multi",
+                "DISABLE_WORKER": "1",
+            }
+            with patch.dict(os.environ, env_patch):
+                import app as app_mod
+
+                database = db_mod.Database(temp_path / "multi.db")
+                try:
+                    rule = database.create_rule(
+                        "monitor, vga, monitor",
+                        include_keywords="@harga, @satuan",
+                        exclude_keywords="wtb",
+                        min_matches=2,
+                    )
+                    settings = database.update_settings(
+                        {
+                            "telegram_bot_token": "123:TOK",
+                            "telegram_chat_id": "456",
+                            "max_post_age_min": 30,
+                            "monitor_enabled": True,
+                        }
+                    )
+                    now = datetime.now(timezone.utc)
+                    fresh_time = (now - timedelta(minutes=1)).isoformat()
+                    queried: list[str] = []
+                    sent_messages: list[str] = []
+
+                    async def fake_fetch(q, _p):
+                        queried.append(q)
+                        if q == "monitor":
+                            return [
+                                {
+                                    "post_id": "SHARED1",
+                                    "author": "u1",
+                                    "text": 'Monitor LG 24" 144Hz 1.4jt',
+                                    "url": "https://www.threads.com/@u1/post/SHARED1",
+                                    "post_time": fresh_time,
+                                    "external_links": [],
+                                }
+                            ]
+                        return [
+                            {
+                                "post_id": "SHARED1",
+                                "author": "u1",
+                                "text": 'Monitor LG 24" 144Hz 1.4jt',
+                                "url": "https://www.threads.com/@u1/post/SHARED1",
+                                "post_time": fresh_time,
+                                "external_links": [],
+                            },
+                            {
+                                "post_id": "VGA1",
+                                "author": "u2",
+                                "text": "RTX 3060 12GB 3.2jt",
+                                "url": "https://www.threads.com/@u2/post/VGA1",
+                                "post_time": fresh_time,
+                                "external_links": [],
+                            },
+                        ]
+
+                    async def fake_notify(_tok, _cid, html_text):
+                        sent_messages.append(html_text)
+                        return True, ""
+
+                    async def no_sleep(_sec):
+                        return None
+
+                    with patch.object(app_mod.asyncio, "sleep", side_effect=no_sleep):
+                        res = asyncio.run(
+                            app_mod.process_rule_scan(
+                                database,
+                                rule,
+                                settings,
+                                temp_path / "session.json",
+                                fetch_fn=fake_fetch,
+                                notify_fn=fake_notify,
+                            )
+                        )
+
+                    self.assertEqual(queried, ["monitor", "vga"])
+                    self.assertEqual(res["matched"], 2)
+                    self.assertEqual(len(sent_messages), 2)
+                    self.assertIn("Match Keyword:</b> monitor", sent_messages[0])
+                    self.assertIn("Match Keyword:</b> vga", sent_messages[1])
                 finally:
                     database.close()
                     app_mod.db.close()

@@ -551,6 +551,7 @@
     input[type="password"],
     input[type="number"],
     input[type="file"],
+    select,
     textarea {
       width: 100%;
       padding: 10px 12px;
@@ -563,10 +564,31 @@
       outline: none;
       transition: border-color 0.15s ease;
     }
-    input:focus, textarea:focus {
+    input:focus, select:focus, textarea:focus {
       border-color: var(--pitch);
     }
     textarea { resize: vertical; min-height: 82px; }
+    .token-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .chip-btn {
+      border: 1px solid var(--card-border);
+      background: var(--card-bg);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 3px 9px;
+      font-family: inherit;
+      font-size: 0.73rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip-btn:hover {
+      color: var(--text);
+      border-color: var(--pitch);
+    }
     .form-row {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
@@ -576,10 +598,25 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      margin-top: 12px;
+      margin-top: 10px;
       font-size: 0.85rem;
       color: var(--text);
       cursor: pointer;
+    }
+    .check-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 8px;
+    }
+    .check-stack .checkline {
+      margin-top: 4px;
+    }
+    .field-hint {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 4px;
+      line-height: 1.35;
     }
     .btn {
       display: inline-flex;
@@ -1041,16 +1078,47 @@
             <!-- Tab: Keyword Baru -->
             <div id="tab-rule" class="inner-card">
               <form id="ruleForm">
-                <label for="ruleQuery">Query Pencarian Threads (wajib)</label>
-                <input id="ruleQuery" type="text" required placeholder="Contoh: link referal, kode referral, claim">
-                <label for="ruleInclude">Kata Wajib Ada (opsional, pisahkan koma)</label>
-                <input id="ruleInclude" type="text" placeholder="Contoh: slot, terbatas, cepat">
+                <label for="rulePreset">Isi Cepat Contoh (opsional, bebas diubah)</label>
+                <select id="rulePreset">
+                  <option value="custom">Custom / Kosong</option>
+                  <option value="sale">Jual Beli / Barang (pakai @harga &amp; @satuan)</option>
+                  <option value="promo">Referral / Promo / Giveaway</option>
+                  <option value="job">Lowongan / Freelance / Project</option>
+                </select>
+
+                <label for="ruleQuery">Query Pencarian Threads (wajib, bisa pisahkan koma)</label>
+                <input id="ruleQuery" type="text" required placeholder="Contoh: monitor, vga, gpu, drawing tablet, huion">
+                <div class="field-hint">Bisa isi 1 kata/frasa atau banyak sekaligus dipisah koma (sistem akan mencari satu per satu ke Threads).</div>
+
+                <label for="ruleInclude">Kata / Pola Wajib Ada (opsional)</label>
+                <textarea id="ruleInclude" style="min-height:62px;" placeholder="Contoh: referral, @link&#10;Atau baris baru untuk syarat kedua: @harga, @satuan"></textarea>
+                <div class="token-chips">
+                  <button type="button" class="chip-btn" data-insert-token="@harga" title="Pola harga (1.5jt, 850k, 900rb, Rp, $)">+ @harga</button>
+                  <button type="button" class="chip-btn" data-insert-token="@satuan" title="Angka + satuan (144hz, 24&quot;, 16gb, 500ml, dll)">+ @satuan</button>
+                  <button type="button" class="chip-btn" data-insert-token="@spek" title="Satuan + istilah spek hardware/layar">+ @spek</button>
+                  <button type="button" class="chip-btn" data-insert-token="@link" title="URL / domain di post">+ @link</button>
+                  <button type="button" class="chip-btn" data-insert-token="@persen" title="Persentase / promo / diskon / gratis">+ @persen</button>
+                  <button type="button" class="chip-btn" data-insert-token="*kata*" title="Wildcard sebagian kata">+ *kata*</button>
+                  <button type="button" class="chip-btn" data-insert-token="/pola/" title="Regex custom">+ /regex/</button>
+                </div>
+                <div class="field-hint">Pisah koma = salah satu cocok (OR). Baris baru = semua baris wajib cocok (AND). Tidak peka huruf besar/kecil.</div>
+
                 <label for="ruleExclude">Kata Pengecualian / Abaikan (opsional, pisahkan koma)</label>
-                <input id="ruleExclude" type="text" placeholder="Contoh: jual, joki, judol, pinjol">
+                <input id="ruleExclude" type="text" placeholder="Contoh: wtb, dicari, *rusak*, iklan">
+
+                <div class="form-row" style="margin-top:4px;">
+                  <div>
+                    <label for="ruleMinMatches">Minimal Kata / Pola Cocok</label>
+                    <input id="ruleMinMatches" type="number" min="1" max="10" value="1">
+                  </div>
+                </div>
+                <div class="field-hint">Isi <code>2</code> atau lebih jika ingin minimal beberapa kata/pola muncul bersamaan.</div>
+
                 <label class="checkline">
                   <input id="ruleRequireLink" type="checkbox">
                   Wajib mengandung link (http / domain)
                 </label>
+
                 <div class="btn-row">
                   <button type="submit" class="btn btn-pitch">Tambah Keyword</button>
                 </div>
@@ -1371,6 +1439,10 @@
         const details = [];
         if (r.include_keywords) details.push("Wajib: " + r.include_keywords);
         if (r.exclude_keywords) details.push("Kecuali: " + r.exclude_keywords);
+        if (r.detect_spec) details.push("Auto: Spek");
+        if (r.detect_price) details.push("Auto: Harga");
+        if (r.detect_sale) details.push("Auto: Kondisi/Jual");
+        if ((r.min_matches || 1) > 1) details.push("Min " + r.min_matches + " sinyal");
         if (r.require_link) details.push("Wajib link");
         sub.textContent = details.join(" • ") || "Tanpa filter tambahan";
 
@@ -1586,6 +1658,63 @@
       $("simText").focus();
     });
 
+    const RULE_PRESETS = {
+      custom: {
+        query: "",
+        include: "",
+        exclude: "",
+        minMatches: 1,
+        requireLink: false,
+      },
+      sale: {
+        query: "monitor, vga, gpu, drawing tablet, huion",
+        include: "@harga, @satuan, @spek, mulus, fullset, minus, nego, cod, dus, garansi",
+        exclude: "wtb, dicari, rekomendasi, saran, mending, *rusak*",
+        minMatches: 2,
+        requireLink: false,
+      },
+      promo: {
+        query: "claude",
+        include: "referral, referal, invite, pass\n@link, claim, klaim, @persen",
+        exclude: "wtb, cari, butuh, *jual*",
+        minMatches: 1,
+        requireLink: false,
+      },
+      job: {
+        query: "loker",
+        include: "remote, wfh, freelance, project, part time\n@harga, @link, apply, kirim cv, dm",
+        exclude: "loker palsu, penipuan, judol",
+        minMatches: 1,
+        requireLink: false,
+      },
+    };
+
+    $("rulePreset").addEventListener("change", (e) => {
+      const preset = RULE_PRESETS[e.target.value];
+      if (!preset) return;
+      $("ruleQuery").value = preset.query;
+      $("ruleInclude").value = preset.include;
+      $("ruleExclude").value = preset.exclude;
+      $("ruleMinMatches").value = String(preset.minMatches);
+      $("ruleRequireLink").checked = Boolean(preset.requireLink);
+    });
+
+    document.querySelectorAll("[data-insert-token]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const token = btn.getAttribute("data-insert-token") || "";
+        const field = $("ruleInclude");
+        const cur = field.value.trimEnd();
+        if (!cur) {
+          field.value = token;
+        } else if (cur.endsWith(",") || cur.endsWith("\n")) {
+          field.value = cur + " " + token;
+        } else {
+          field.value = cur + ", " + token;
+        }
+        field.focus();
+      });
+    });
+
     $("ruleForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const msg = $("ruleMsg");
@@ -1598,12 +1727,15 @@
             include_keywords: $("ruleInclude").value,
             exclude_keywords: $("ruleExclude").value,
             require_link: $("ruleRequireLink").checked,
+            min_matches: Number($("ruleMinMatches").value || 1),
           }),
         });
+        $("rulePreset").value = "custom";
         $("ruleQuery").value = "";
         $("ruleInclude").value = "";
         $("ruleExclude").value = "";
         $("ruleRequireLink").checked = false;
+        $("ruleMinMatches").value = "1";
         showMsg(msg, "Keyword berhasil ditambahkan.", true);
         await Promise.all([loadRules(), loadStatus()]);
       } catch (err) {
@@ -1706,13 +1838,16 @@
             send_telegram: $("simSendTg").checked,
           }),
         });
+        const sigText = Array.isArray(res.signals) && res.signals.length
+          ? " [Sinyal: " + res.signals.join(", ") + "]"
+          : "";
         if (!res.matched) {
-          showMsg(msg, "Tidak cocok dengan filter (" + res.reason + ").", false);
+          showMsg(msg, "Tidak cocok dengan filter (" + res.reason + ")." + sigText, false);
         } else {
           const tgInfo = res.notified
             ? "Telegram terkirim!"
             : ("Tidak terkirim ke Telegram: " + (res.notify_error || "dimatikan"));
-          showMsg(msg, "Cocok dengan keyword! " + tgInfo, true);
+          showMsg(msg, "Cocok dengan keyword!" + sigText + " " + tgInfo, true);
           await Promise.all([loadAlerts(), loadStatus()]);
         }
       } catch (err) {

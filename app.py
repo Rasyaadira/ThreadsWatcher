@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from db import Database, utc_now_iso
-from matcher import matches_rule, post_age_minutes
+from matcher import evaluate_rule, post_age_minutes
 from notifier import format_alert_html, send_telegram_async
 from scraper import (
     ScrapeError,
@@ -155,6 +155,19 @@ def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _split_rule_queries(raw_query: str) -> list[str]:
+    """Split a rule's query string on commas/newlines while keeping unique order."""
+    seen: set[str] = set()
+    queries: list[str] = []
+    for part in re.split(r"[,\r\n]+", str(raw_query or "")):
+        cleaned = part.strip()
+        key = cleaned.lower()
+        if cleaned and key not in seen:
+            seen.add(key)
+            queries.append(cleaned)
+    return queries
+
+
 async def process_rule_scan(
     database: Database,
     rule: dict[str, Any],
@@ -163,85 +176,109 @@ async def process_rule_scan(
     fetch_fn=fetch_recent_posts,
     notify_fn=send_telegram_async,
 ) -> dict[str, Any]:
-    """Scan one keyword rule, seed on first run, dedupe, match, and notify."""
-    try:
-        posts = await fetch_fn(rule["query"], session_path)
-    except SessionBlockedError as exc:
-        reason = str(exc)
-        database.update_settings({"monitor_enabled": False})
-        database.set_status(
-            state="paused_auth_required",
-            message=reason,
-            last_error=reason,
-            last_check_at=utc_now_iso(),
-        )
-        if _telegram_configured(settings):
-            warn_html = (
-                "⚠️ <b>Pemantauan Threads Dijeda</b>\n"
-                f"{html.escape(reason)}\n\n"
-                "Silakan login ulang memakai <code>login_helper.py</code> lalu upload <code>session.json</code> di dashboard."
-            )
-            await notify_fn(
-                settings["telegram_bot_token"],
-                settings["telegram_chat_id"],
-                warn_html,
-            )
-        return {"blocked": True, "error": reason, "fetched": 0, "matched": 0}
-
+    """Scan one keyword rule (single or comma-separated queries), dedupe, match, and notify."""
+    sub_queries = _split_rule_queries(rule["query"]) or [rule["query"].strip()]
     is_first_seed = not bool(rule.get("seeded"))
+    total_fetched = 0
     matched_count = 0
+    any_success = False
+    last_scrape_error: ScrapeError | None = None
 
-    for post in posts:
-        post_id = str(post.get("post_id") or "").strip()
-        if not post_id or database.is_seen(post_id):
-            continue
-        database.mark_seen(post_id)
+    for q_idx, sub_query in enumerate(sub_queries):
+        try:
+            posts = await fetch_fn(sub_query, session_path)
+            any_success = True
+        except SessionBlockedError as exc:
+            reason = str(exc)
+            database.update_settings({"monitor_enabled": False})
+            database.set_status(
+                state="paused_auth_required",
+                message=reason,
+                last_error=reason,
+                last_check_at=utc_now_iso(),
+            )
+            if _telegram_configured(settings):
+                warn_html = (
+                    "⚠️ <b>Pemantauan Threads Dijeda</b>\n"
+                    f"{html.escape(reason)}\n\n"
+                    "Silakan login ulang memakai <code>login_helper.py</code> lalu upload <code>session.json</code> di dashboard."
+                )
+                await notify_fn(
+                    settings["telegram_bot_token"],
+                    settings["telegram_chat_id"],
+                    warn_html,
+                )
+            return {
+                "blocked": True,
+                "error": reason,
+                "fetched": total_fetched,
+                "matched": matched_count,
+            }
+        except ScrapeError as exc:
+            last_scrape_error = exc
+            posts = []
 
-        if is_first_seed:
-            age = post_age_minutes(post.get("post_time"))
-            if age is None or age > 5.0:
+        total_fetched += len(posts)
+        for post in posts:
+            post_id = str(post.get("post_id") or "").strip()
+            if not post_id or database.is_seen(post_id):
+                continue
+            database.mark_seen(post_id)
+
+            if is_first_seed:
+                age = post_age_minutes(post.get("post_time"))
+                if age is None or age > 5.0:
+                    continue
+
+            eval_res = evaluate_rule(
+                post,
+                rule,
+                max_post_age_min=settings["max_post_age_min"],
+            )
+            if not eval_res["matched"]:
                 continue
 
-        matched, _reason = matches_rule(
-            post,
-            rule,
-            max_post_age_min=settings["max_post_age_min"],
-        )
-        if not matched:
-            continue
+            matched_count += 1
+            notified = False
+            notify_error = ""
+            if _telegram_configured(settings):
+                msg_html = format_alert_html(
+                    post, sub_query, matched_signals=eval_res["signals"]
+                )
+                notified, notify_error = await notify_fn(
+                    settings["telegram_bot_token"],
+                    settings["telegram_chat_id"],
+                    msg_html,
+                )
+            else:
+                notify_error = "Telegram belum dikonfigurasi."
 
-        matched_count += 1
-        notified = False
-        notify_error = ""
-        if _telegram_configured(settings):
-            msg_html = format_alert_html(post, rule["query"])
-            notified, notify_error = await notify_fn(
-                settings["telegram_bot_token"],
-                settings["telegram_chat_id"],
-                msg_html,
+            database.add_alert(
+                post_id=post_id,
+                rule_id=rule.get("id"),
+                rule_query=sub_query,
+                author=str(post.get("author") or "unknown"),
+                text=str(post.get("text") or ""),
+                url=str(post.get("url") or ""),
+                post_time=post.get("post_time"),
+                notified=notified,
+                notify_error=notify_error,
             )
-        else:
-            notify_error = "Telegram belum dikonfigurasi."
 
-        database.add_alert(
-            post_id=post_id,
-            rule_id=rule.get("id"),
-            rule_query=rule["query"],
-            author=str(post.get("author") or "unknown"),
-            text=str(post.get("text") or ""),
-            url=str(post.get("url") or ""),
-            post_time=post.get("post_time"),
-            notified=notified,
-            notify_error=notify_error,
-        )
+        if q_idx < len(sub_queries) - 1:
+            await asyncio.sleep(random.uniform(3.0, 6.0))
 
-    if is_first_seed and rule.get("id") is not None:
+    if is_first_seed and any_success and rule.get("id") is not None:
         database.mark_rule_seeded(int(rule["id"]))
+
+    if last_scrape_error is not None and not any_success:
+        raise last_scrape_error
 
     return {
         "blocked": False,
-        "fetched": len(posts),
+        "fetched": total_fetched,
         "matched": matched_count,
+        "error": str(last_scrape_error) if last_scrape_error else None,
     }
 
 
@@ -305,6 +342,8 @@ async def monitor_loop() -> None:
                     if result.get("blocked"):
                         blocked = True
                         break
+                    if result.get("error"):
+                        last_error = str(result["error"])
                     total_matched += int(result.get("matched", 0))
                 except SessionMissingError as exc:
                     last_error = str(exc)
@@ -402,6 +441,10 @@ class RuleCreateBody(BaseModel):
     include_keywords: str = ""
     exclude_keywords: str = ""
     require_link: bool = False
+    detect_price: bool = False
+    detect_spec: bool = False
+    detect_sale: bool = False
+    min_matches: int = Field(default=1, ge=1, le=10)
 
 
 class RulePatchBody(BaseModel):
@@ -530,6 +573,10 @@ def create_rule(body: RuleCreateBody) -> dict[str, Any]:
             include_keywords=body.include_keywords,
             exclude_keywords=body.exclude_keywords,
             require_link=body.require_link,
+            detect_price=body.detect_price,
+            detect_spec=body.detect_spec,
+            detect_sale=body.detect_sale,
+            min_matches=body.min_matches,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -648,18 +695,26 @@ async def simulate_post(body: SimulateBody) -> dict[str, Any]:
     }
 
     matched_rule: dict[str, Any] | None = None
+    matched_signals: list[str] = []
     last_reason = "no_match"
+    best_signals: list[str] = []
     for r in target_rules:
-        ok, reason = matches_rule(post, r, max_post_age_min=settings["max_post_age_min"])
-        last_reason = reason
-        if ok:
+        eval_res = evaluate_rule(
+            post, r, max_post_age_min=settings["max_post_age_min"]
+        )
+        last_reason = eval_res["reason"]
+        if len(eval_res["signals"]) > len(best_signals):
+            best_signals = eval_res["signals"]
+        if eval_res["matched"]:
             matched_rule = r
+            matched_signals = eval_res["signals"]
             break
 
     if not matched_rule:
         return {
             "matched": False,
             "reason": last_reason,
+            "signals": best_signals,
             "alert": None,
             "notified": False,
             "notify_error": "",
@@ -669,7 +724,9 @@ async def simulate_post(body: SimulateBody) -> dict[str, Any]:
     notify_error = ""
     if body.send_telegram:
         if _telegram_configured(settings):
-            msg_html = format_alert_html(post, matched_rule["query"])
+            msg_html = format_alert_html(
+                post, matched_rule["query"], matched_signals=matched_signals
+            )
             notified, notify_error = await send_telegram_async(
                 settings["telegram_bot_token"],
                 settings["telegram_chat_id"],
@@ -693,6 +750,7 @@ async def simulate_post(body: SimulateBody) -> dict[str, Any]:
     return {
         "matched": True,
         "reason": "matched",
+        "signals": matched_signals,
         "alert": alert,
         "notified": notified,
         "notify_error": notify_error,

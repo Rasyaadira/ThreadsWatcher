@@ -10,7 +10,11 @@ import urllib.request
 from typing import Any
 
 
-def format_alert_html(post: dict[str, Any], rule_query: str) -> str:
+def format_alert_html(
+    post: dict[str, Any],
+    rule_query: str,
+    matched_signals: list[str] | None = None,
+) -> str:
     """Format a matched Threads post as safe Telegram HTML."""
     safe_query = html.escape(str(rule_query or ""))
     safe_author = html.escape(str(post.get("author") or "unknown").lstrip("@"))
@@ -26,9 +30,11 @@ def format_alert_html(post: dict[str, Any], rule_query: str) -> str:
     lines = [
         f"🔔 <b>Match Keyword:</b> {safe_query}",
         f"👤 @{safe_author}{time_line}",
-        "",
-        safe_text,
     ]
+    if matched_signals:
+        preview = ", ".join(html.escape(str(sig)) for sig in matched_signals[:6])
+        lines.append(f"🏷️ <b>Sinyal:</b> {preview}")
+    lines.extend(["", safe_text])
 
     raw_url = str(post.get("url") or "").strip()
     if raw_url.startswith(("https://", "http://")):
