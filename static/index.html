@@ -407,6 +407,11 @@
       display: flex;
       flex-direction: column;
     }
+    .rules-scroll {
+      max-height: 270px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
     .clean-row {
       display: flex;
       align-items: center;
@@ -430,9 +435,24 @@
     }
     .row-actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
+      justify-content: flex-end;
       gap: 6px;
       flex-shrink: 0;
+    }
+    .edit-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 12px;
+      background: var(--pill-blue-bg);
+      color: var(--pill-blue-fg);
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin-bottom: 10px;
     }
 
     /* Status Pills */
@@ -942,7 +962,7 @@
                 <h3 class="inner-title">Keyword & Filter Aktif</h3>
                 <button id="btnInlineAdd" class="btn btn-sm" type="button">+ Tambah</button>
               </div>
-              <div id="rulesList" class="clean-list"></div>
+              <div id="rulesList" class="clean-list rules-scroll"></div>
               <div class="inner-foot">Pencarian Recent Threads</div>
             </div>
 
@@ -1078,6 +1098,9 @@
             <!-- Tab: Keyword Baru -->
             <div id="tab-rule" class="inner-card">
               <form id="ruleForm">
+                <div id="ruleEditBanner" class="edit-banner hidden">
+                  <span id="ruleEditLabel">Sedang mengedit keyword</span>
+                </div>
                 <label for="rulePreset">Isi Cepat Contoh (opsional, bebas diubah)</label>
                 <select id="rulePreset">
                   <option value="custom">Custom / Kosong</option>
@@ -1114,13 +1137,20 @@
                 </div>
                 <div class="field-hint">Isi <code>2</code> atau lebih jika ingin minimal beberapa kata/pola muncul bersamaan.</div>
 
-                <label class="checkline">
-                  <input id="ruleRequireLink" type="checkbox">
-                  Wajib mengandung link (http / domain)
-                </label>
+                <div class="check-stack">
+                  <label class="checkline">
+                    <input id="ruleIndonesianOnly" type="checkbox" checked>
+                    Hanya postingan Bahasa Indonesia
+                  </label>
+                  <label class="checkline">
+                    <input id="ruleRequireLink" type="checkbox">
+                    Wajib mengandung link (http / domain)
+                  </label>
+                </div>
 
                 <div class="btn-row">
-                  <button type="submit" class="btn btn-pitch">Tambah Keyword</button>
+                  <button id="btnRuleSubmit" type="submit" class="btn btn-pitch">Tambah Keyword</button>
+                  <button id="btnCancelRuleEdit" type="button" class="btn hidden">Batal Edit</button>
                 </div>
                 <div id="ruleMsg" class="msg hidden"></div>
               </form>
@@ -1159,12 +1189,12 @@
             <!-- Tab: Session -->
             <div id="tab-session" class="inner-card hidden">
               <p class="panel-sub" style="margin-bottom:8px;">
-                Gunakan <strong>akun Threads cadangan</strong> di <code>login_helper.py</code> lalu upload atau tempel isi <code>session.json</code>.
+                Gunakan <strong>akun Threads cadangan</strong>: tempel langsung JSON dari <strong>Cookie-Editor</strong> (Export as JSON di <code>threads.com</code>) atau upload <code>session.json</code> dari <code>login_helper.py</code>.
               </p>
-              <label for="sessionFile">Upload file session.json</label>
+              <label for="sessionFile">Upload file JSON (session.json / Cookie-Editor)</label>
               <input id="sessionFile" type="file" accept=".json,application/json">
-              <label for="sessionJson">Atau tempel isi JSON session</label>
-              <textarea id="sessionJson" placeholder='{"cookies": [...], "origins": [...]}'></textarea>
+              <label for="sessionJson">Atau tempel langsung isi JSON session / Cookie-Editor</label>
+              <textarea id="sessionJson" placeholder='Tempel [{"name": "csrftoken", ...}] atau {"cookies": [...], "origins": [...]}'></textarea>
               <div class="btn-row">
                 <button id="btnUploadSession" type="button" class="btn btn-pitch">Simpan Sesi</button>
                 <button id="btnDeleteSession" type="button" class="btn btn-danger">Hapus Sesi</button>
@@ -1443,6 +1473,7 @@
         if (r.detect_price) details.push("Auto: Harga");
         if (r.detect_sale) details.push("Auto: Kondisi/Jual");
         if ((r.min_matches || 1) > 1) details.push("Min " + r.min_matches + " sinyal");
+        if (r.indonesian_only) details.push("Bahasa Indonesia");
         if (r.require_link) details.push("Wajib link");
         sub.textContent = details.join(" • ") || "Tanpa filter tambahan";
 
@@ -1455,6 +1486,12 @@
         const badge = document.createElement("span");
         badge.className = "pill " + (r.enabled ? "ok" : "");
         badge.textContent = r.enabled ? "Aktif" : "Off";
+
+        const btnEdit = document.createElement("button");
+        btnEdit.type = "button";
+        btnEdit.className = "btn btn-sm";
+        btnEdit.textContent = "Edit";
+        btnEdit.addEventListener("click", () => startEditRule(r));
 
         const btnToggle = document.createElement("button");
         btnToggle.type = "button";
@@ -1474,10 +1511,14 @@
         btnDel.textContent = "Hapus";
         btnDel.addEventListener("click", async () => {
           await api("/api/rules/" + r.id, { method: "DELETE" });
+          if (editingRuleId === r.id) {
+            cancelEditRule(true);
+          }
           await Promise.all([loadRules(), loadStatus()]);
         });
 
         actions.appendChild(badge);
+        actions.appendChild(btnEdit);
         actions.appendChild(btnToggle);
         actions.appendChild(btnDel);
 
@@ -1605,14 +1646,71 @@
       Promise.all([loadStatus(), loadRules(), loadAlerts()]).catch(() => {});
     });
 
-    $("btnQuickAddRule").addEventListener("click", () => {
+    let editingRuleId = null;
+    let editingRuleLegacyFlags = { detect_price: false, detect_spec: false, detect_sale: false };
+
+    function resetRuleFormFields() {
+      $("rulePreset").value = "custom";
+      $("ruleQuery").value = "";
+      $("ruleInclude").value = "";
+      $("ruleExclude").value = "";
+      $("ruleIndonesianOnly").checked = true;
+      $("ruleRequireLink").checked = false;
+      $("ruleMinMatches").value = "1";
+    }
+
+    function cancelEditRule(clearInputs = true) {
+      editingRuleId = null;
+      editingRuleLegacyFlags = { detect_price: false, detect_spec: false, detect_sale: false };
+      $("ruleEditBanner").classList.add("hidden");
+      $("btnCancelRuleEdit").classList.add("hidden");
+      $("btnRuleSubmit").textContent = "Tambah Keyword";
+      if (clearInputs) {
+        resetRuleFormFields();
+      }
+    }
+
+    function startEditRule(rule) {
+      editingRuleId = rule.id;
+      editingRuleLegacyFlags = {
+        detect_price: Boolean(rule.detect_price),
+        detect_spec: Boolean(rule.detect_spec),
+        detect_sale: Boolean(rule.detect_sale),
+      };
       setViewMode("overview");
       setConfigTab("rule");
+      hideMsg($("ruleMsg"));
+      $("rulePreset").value = "custom";
+      $("ruleQuery").value = rule.query || "";
+      $("ruleInclude").value = rule.include_keywords || "";
+      $("ruleExclude").value = rule.exclude_keywords || "";
+      $("ruleIndonesianOnly").checked = Boolean(rule.indonesian_only);
+      $("ruleRequireLink").checked = Boolean(rule.require_link);
+      $("ruleMinMatches").value = String(rule.min_matches || 1);
+      $("ruleEditLabel").textContent = "Sedang mengedit: " + (rule.query || ("#" + rule.id));
+      $("ruleEditBanner").classList.remove("hidden");
+      $("btnCancelRuleEdit").classList.remove("hidden");
+      $("btnRuleSubmit").textContent = "Simpan Perubahan";
+      $("configSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      $("ruleQuery").focus();
+    }
+
+    $("btnQuickAddRule").addEventListener("click", () => {
+      cancelEditRule(true);
+      setViewMode("overview");
+      setConfigTab("rule");
+      $("configSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
       $("ruleQuery").focus();
     });
     $("btnInlineAdd").addEventListener("click", () => {
+      cancelEditRule(true);
       setConfigTab("rule");
+      $("configSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
       $("ruleQuery").focus();
+    });
+    $("btnCancelRuleEdit").addEventListener("click", () => {
+      cancelEditRule(true);
+      hideMsg($("ruleMsg"));
     });
 
     $("btnPanelSettings").addEventListener("click", () => {
@@ -1719,24 +1817,36 @@
       e.preventDefault();
       const msg = $("ruleMsg");
       hideMsg(msg);
+      const isEdit = editingRuleId !== null;
+      const payload = {
+        query: $("ruleQuery").value,
+        include_keywords: $("ruleInclude").value,
+        exclude_keywords: $("ruleExclude").value,
+        indonesian_only: $("ruleIndonesianOnly").checked,
+        require_link: $("ruleRequireLink").checked,
+        min_matches: Number($("ruleMinMatches").value || 1),
+      };
+      if (isEdit) {
+        payload.detect_price = editingRuleLegacyFlags.detect_price;
+        payload.detect_spec = editingRuleLegacyFlags.detect_spec;
+        payload.detect_sale = editingRuleLegacyFlags.detect_sale;
+      }
       try {
-        await api("/api/rules", {
-          method: "POST",
-          body: JSON.stringify({
-            query: $("ruleQuery").value,
-            include_keywords: $("ruleInclude").value,
-            exclude_keywords: $("ruleExclude").value,
-            require_link: $("ruleRequireLink").checked,
-            min_matches: Number($("ruleMinMatches").value || 1),
-          }),
-        });
-        $("rulePreset").value = "custom";
-        $("ruleQuery").value = "";
-        $("ruleInclude").value = "";
-        $("ruleExclude").value = "";
-        $("ruleRequireLink").checked = false;
-        $("ruleMinMatches").value = "1";
-        showMsg(msg, "Keyword berhasil ditambahkan.", true);
+        if (isEdit) {
+          await api("/api/rules/" + editingRuleId, {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          });
+          cancelEditRule(true);
+          showMsg(msg, "Keyword berhasil diperbarui.", true);
+        } else {
+          await api("/api/rules", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          resetRuleFormFields();
+          showMsg(msg, "Keyword berhasil ditambahkan.", true);
+        }
         await Promise.all([loadRules(), loadStatus()]);
       } catch (err) {
         showMsg(msg, err.message, false);

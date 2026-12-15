@@ -87,6 +87,7 @@ class Database:
                     detect_spec INTEGER NOT NULL DEFAULT 0,
                     detect_sale INTEGER NOT NULL DEFAULT 0,
                     min_matches INTEGER NOT NULL DEFAULT 1,
+                    indonesian_only INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     seeded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
@@ -126,6 +127,7 @@ class Database:
                 ("detect_spec", "INTEGER NOT NULL DEFAULT 0"),
                 ("detect_sale", "INTEGER NOT NULL DEFAULT 0"),
                 ("min_matches", "INTEGER NOT NULL DEFAULT 1"),
+                ("indonesian_only", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in existing_cols:
                     self._conn.execute(
@@ -250,6 +252,7 @@ class Database:
             "detect_spec": bool(row["detect_spec"]),
             "detect_sale": bool(row["detect_sale"]),
             "min_matches": _clamp_int(row["min_matches"], 1, 1, 10),
+            "indonesian_only": bool(row["indonesian_only"]),
             "enabled": bool(row["enabled"]),
             "seeded": bool(row["seeded"]),
             "created_at": row["created_at"],
@@ -283,6 +286,7 @@ class Database:
         detect_spec: bool = False,
         detect_sale: bool = False,
         min_matches: int = 1,
+        indonesian_only: bool = False,
     ) -> dict[str, Any]:
         """Insert a new keyword rule."""
         cleaned_query = query.strip()
@@ -295,9 +299,9 @@ class Database:
                 """
                 INSERT INTO rules (
                     query, include_keywords, exclude_keywords, require_link,
-                    detect_price, detect_spec, detect_sale, min_matches,
+                    detect_price, detect_spec, detect_sale, min_matches, indonesian_only,
                     enabled, seeded, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
                 """,
                 (
                     cleaned_query,
@@ -308,6 +312,7 @@ class Database:
                     1 if detect_spec else 0,
                     1 if detect_sale else 0,
                     safe_min,
+                    1 if indonesian_only else 0,
                     now,
                 ),
             )
@@ -326,6 +331,57 @@ class Database:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    def update_rule(
+        self,
+        rule_id: int,
+        query: str,
+        include_keywords: str = "",
+        exclude_keywords: str = "",
+        require_link: bool = False,
+        detect_price: bool = False,
+        detect_spec: bool = False,
+        detect_sale: bool = False,
+        min_matches: int = 1,
+        indonesian_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """Update an existing keyword rule. Returns updated rule or None if missing."""
+        cleaned_query = query.strip()
+        if not cleaned_query:
+            raise ValueError("Query pencarian tidak boleh kosong.")
+        safe_min = _clamp_int(min_matches, 1, 1, 10)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE rules
+                SET query = ?,
+                    include_keywords = ?,
+                    exclude_keywords = ?,
+                    require_link = ?,
+                    detect_price = ?,
+                    detect_spec = ?,
+                    detect_sale = ?,
+                    min_matches = ?,
+                    indonesian_only = ?
+                WHERE id = ?
+                """,
+                (
+                    cleaned_query,
+                    include_keywords.strip(),
+                    exclude_keywords.strip(),
+                    1 if require_link else 0,
+                    1 if detect_price else 0,
+                    1 if detect_spec else 0,
+                    1 if detect_sale else 0,
+                    safe_min,
+                    1 if indonesian_only else 0,
+                    rule_id,
+                ),
+            )
+            self._conn.commit()
+            if cur.rowcount <= 0:
+                return None
+        return self.get_rule(rule_id)
 
     def mark_rule_seeded(self, rule_id: int) -> None:
         """Mark initial baseline seeding completed for a rule."""

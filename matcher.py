@@ -204,6 +204,94 @@ def _match_term_hits(
     return [val or key]
 
 
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u0900-\u097f]"
+)
+_URL_STRIP_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_UI_NOISE_LINE_RE = re.compile(
+    r"^(?:\d+[smhdw]|translate|see translation|/|\d+(?:[.,]\d+)?[km]?)$",
+    re.IGNORECASE,
+)
+
+_MY_MARKER_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9])rm\s*\d[\d.,]*(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:nak|takde|takda|korang|korg|wasap|berbaloi|cheras|selangor|ampang|melawati|johor|penang|melaka|sabah|sarawak|shah\s+alam|petaling|cyberjaya|seremban|wangsa\s+walk|malaysia)(?![a-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+_ID_STRONG_OVERRIDE_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9])rp\.?\s*\d[\d.,]*(?![a-z0-9])"
+    r"|(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:jt|juta|rb|ribu)(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:jakarta|jaksel|jakbar|jaktim|jakpus|jakut|bandung|bdg|surabaya|sby|jogja|yogyakarta|semarang|malang|medan|bekasi|depok|tangerang|tangsel|bogor|solo|bali|denpasar|palembang|makassar|balikpapan|batam|pekanbaru|lampung|sidoarjo|curug|citra\s*raya|karawaci|bsd|bintaro|cikarang|karawang|indonesia)(?![a-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+_ID_EVIDENCE_RE = re.compile(
+    r"(?:"
+    r"(?<![a-z0-9])rp\.?\s*\d[\d.,]*(?![a-z0-9])"
+    r"|(?<![a-z0-9])\d+(?:[.,]\d+)?\s*(?:jt|juta|rb|ribu)(?![a-z0-9])"
+    r"|(?<![a-z0-9])[a-z]{5,}nya(?![a-z0-9])"
+    r"|(?<![a-z0-9])(?:"
+    r"yang|yg|dengan|dgn|untuk|utk|dari|atau|tidak|tdk|gak|gk|ga|nggak|enggak|"
+    r"bisa|mau|sudah|udah|belum|blm|masih|baru|bagus|murah|mahal|aman|semua|sedikit|cocok|lebih|"
+    r"hanya|cuma|doang|aja|banget|bgt|kali|lagi|punya|kasih|minta|bagi|butuh|cari|dicari|"
+    r"rekomen|rekomendasi|mending|soalnya|karena|krn|kalau|kalo|jika|biar|supaya|agar|"
+    r"jual|dijual|jualan|beli|dibeli|pembelian|pemakaian|kelengkapan|garansi|harga|mulus|nego|rekber|mahar|lepas|bekas|seken|lok|lokasi|minat|"
+    r"diskon|potongan|berlaku|syarat|ketentuan|hingga|khusus|tanggal|lumayan|hemat|dibanding|kerja|buat|fisik|edisi|pakai|tanya|biaya|benerin|habis|berapa|usah|ambil|saja|"
+    r"sekitar|daerah|wilayah|kota|kabupaten|segera|cepat|terbatas|buruan|bulan|tahun|minggu|nih|tuh|deh|dong|sih|kok|gan|kak|bang|mbak|bos|"
+    r"januari|februari|maret|mei|juni|juli|agustus|oktober|desember|"
+    r"jakarta|jaksel|jakbar|jaktim|jakpus|jakut|bandung|bdg|surabaya|sby|jogja|yogyakarta|semarang|malang|medan|bekasi|depok|tangerang|tangsel|bogor|solo|bali|denpasar|palembang|makassar|balikpapan|batam|pekanbaru|lampung|sidoarjo|curug|citra\s*raya|karawaci|bsd|bintaro|cikarang|karawang|indonesia|jkt"
+    r")(?![a-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+_FOREIGN_STOP_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"the|is|are|was|were|have|has|had|this|that|these|those|with|from|your|you|my|our|their|"
+    r"what|when|where|which|who|why|how|would|could|should|anyone|please|thanks|available|selling|looking\s+for|pickup|shipping|"
+    r"el|la|los|las|una|para|con|por|que|como|pero|muy|son|les|des|une|pour|avec|dans|nicht|und|ich|der|die|das|"
+    r"ang|mga|yung|naman|kasi|para\s+sa"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_indonesian_text(text: str) -> bool:
+    """Return True when post text appears to be Indonesian (filtering out English, Malay, CJK, etc.)."""
+    cleaned_lines = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip() and not _UI_NOISE_LINE_RE.match(line.strip())
+    ]
+    cleaned = _URL_STRIP_RE.sub(" ", "\n".join(cleaned_lines)).strip()
+    if not cleaned:
+        return False
+
+    if len(_NON_LATIN_SCRIPT_RE.findall(cleaned)) >= 2:
+        return False
+
+    has_strong_id = bool(_ID_STRONG_OVERRIDE_RE.search(cleaned))
+    if _MY_MARKER_RE.search(cleaned) and not has_strong_id:
+        return False
+
+    id_hits = len(_ID_EVIDENCE_RE.findall(cleaned))
+    if id_hits == 0:
+        return False
+
+    foreign_hits = len(_FOREIGN_STOP_RE.findall(cleaned))
+    if id_hits == 1 and foreign_hits >= 3 and not has_strong_id:
+        return False
+    if foreign_hits >= max(4, id_hits * 3):
+        return False
+
+    return True
+
+
 def has_link(text: str, external_links: list[str] | None = None) -> bool:
     """Return True if post contains external links or URL-like patterns."""
     if external_links:
@@ -247,6 +335,9 @@ def evaluate_rule(
         age = post_age_minutes(post.get("post_time"), now=now)
         if age is not None and age > max_post_age_min:
             return {"matched": False, "reason": "too_old", "signals": []}
+
+    if rule.get("indonesian_only") and not is_indonesian_text(text):
+        return {"matched": False, "reason": "non_indonesian", "signals": []}
 
     for term in parse_csv_keywords(rule.get("exclude_keywords")):
         if _match_term_hits(term, text, external_links):

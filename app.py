@@ -29,6 +29,7 @@ from scraper import (
     SessionMissingError,
     fetch_recent_posts,
     find_chromium_executable,
+    threads_browser_session,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -175,6 +176,8 @@ async def process_rule_scan(
     session_path: Path,
     fetch_fn=fetch_recent_posts,
     notify_fn=send_telegram_async,
+    context: Any = None,
+    cycle_cache: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Scan one keyword rule (single or comma-separated queries), dedupe, match, and notify."""
     sub_queries = _split_rule_queries(rule["query"]) or [rule["query"].strip()]
@@ -182,41 +185,56 @@ async def process_rule_scan(
     total_fetched = 0
     matched_count = 0
     any_success = False
+    network_fetches = 0
     last_scrape_error: ScrapeError | None = None
 
     for q_idx, sub_query in enumerate(sub_queries):
-        try:
-            posts = await fetch_fn(sub_query, session_path)
+        cache_key = sub_query.lower()
+        used_cache = cycle_cache is not None and cache_key in cycle_cache
+        if used_cache:
+            posts = cycle_cache[cache_key]
             any_success = True
-        except SessionBlockedError as exc:
-            reason = str(exc)
-            database.update_settings({"monitor_enabled": False})
-            database.set_status(
-                state="paused_auth_required",
-                message=reason,
-                last_error=reason,
-                last_check_at=utc_now_iso(),
-            )
-            if _telegram_configured(settings):
-                warn_html = (
-                    "⚠️ <b>Pemantauan Threads Dijeda</b>\n"
-                    f"{html.escape(reason)}\n\n"
-                    "Silakan login ulang memakai <code>login_helper.py</code> lalu upload <code>session.json</code> di dashboard."
+        else:
+            try:
+                if context is not None and fetch_fn is fetch_recent_posts:
+                    posts = await fetch_recent_posts(sub_query, session_path, context=context)
+                else:
+                    posts = await fetch_fn(sub_query, session_path)
+                any_success = True
+                network_fetches += 1
+                if cycle_cache is not None:
+                    cycle_cache[cache_key] = posts
+            except SessionBlockedError as exc:
+                reason = str(exc)
+                database.update_settings({"monitor_enabled": False})
+                database.set_status(
+                    state="paused_auth_required",
+                    message=reason,
+                    last_error=reason,
+                    last_check_at=utc_now_iso(),
                 )
-                await notify_fn(
-                    settings["telegram_bot_token"],
-                    settings["telegram_chat_id"],
-                    warn_html,
-                )
-            return {
-                "blocked": True,
-                "error": reason,
-                "fetched": total_fetched,
-                "matched": matched_count,
-            }
-        except ScrapeError as exc:
-            last_scrape_error = exc
-            posts = []
+                if _telegram_configured(settings):
+                    warn_html = (
+                        "⚠️ <b>Pemantauan Threads Dijeda</b>\n"
+                        f"{html.escape(reason)}\n\n"
+                        "Silakan ambil cookie/sesi baru dari <code>threads.com</code> (atau <code>login_helper.py</code>) lalu simpan di tab <b>Sesi</b> dashboard."
+                    )
+                    await notify_fn(
+                        settings["telegram_bot_token"],
+                        settings["telegram_chat_id"],
+                        warn_html,
+                    )
+                return {
+                    "blocked": True,
+                    "error": reason,
+                    "fetched": total_fetched,
+                    "matched": matched_count,
+                    "network_fetches": network_fetches,
+                }
+            except ScrapeError as exc:
+                last_scrape_error = exc
+                network_fetches += 1
+                posts = []
 
         total_fetched += len(posts)
         for post in posts:
@@ -265,8 +283,8 @@ async def process_rule_scan(
                 notify_error=notify_error,
             )
 
-        if q_idx < len(sub_queries) - 1:
-            await asyncio.sleep(random.uniform(3.0, 6.0))
+        if not used_cache and q_idx < len(sub_queries) - 1:
+            await asyncio.sleep(random.uniform(4.5, 8.0))
 
     if is_first_seed and any_success and rule.get("id") is not None:
         database.mark_rule_seeded(int(rule["id"]))
@@ -278,6 +296,7 @@ async def process_rule_scan(
         "blocked": False,
         "fetched": total_fetched,
         "matched": matched_count,
+        "network_fetches": network_fetches,
         "error": str(last_scrape_error) if last_scrape_error else None,
     }
 
@@ -330,33 +349,42 @@ async def monitor_loop() -> None:
             blocked = False
             last_error: str | None = None
             total_matched = 0
+            cycle_cache: dict[str, list[dict[str, Any]]] = {}
 
-            for idx, rule in enumerate(rules):
-                latest_settings = db.get_settings()
-                if not latest_settings["monitor_enabled"] and not run_once:
-                    break
-                try:
-                    result = await process_rule_scan(
-                        db, rule, latest_settings, SESSION_FILE
-                    )
-                    if result.get("blocked"):
-                        blocked = True
-                        break
-                    if result.get("error"):
-                        last_error = str(result["error"])
-                    total_matched += int(result.get("matched", 0))
-                except SessionMissingError as exc:
-                    last_error = str(exc)
-                    db.set_status(state="needs_session", message=last_error)
-                    blocked = True
-                    break
-                except ScrapeError as exc:
-                    last_error = str(exc)
-                except Exception as exc:
-                    last_error = f"Error tak terduga: {exc}"
+            try:
+                async with threads_browser_session(SESSION_FILE) as browser_ctx:
+                    for idx, rule in enumerate(rules):
+                        latest_settings = db.get_settings()
+                        if not latest_settings["monitor_enabled"] and not run_once:
+                            break
+                        network_fetches = 0
+                        try:
+                            result = await process_rule_scan(
+                                db,
+                                rule,
+                                latest_settings,
+                                SESSION_FILE,
+                                context=browser_ctx,
+                                cycle_cache=cycle_cache,
+                            )
+                            network_fetches = int(result.get("network_fetches", 0))
+                            if result.get("blocked"):
+                                blocked = True
+                                break
+                            if result.get("error"):
+                                last_error = str(result["error"])
+                            total_matched += int(result.get("matched", 0))
+                        except ScrapeError as exc:
+                            last_error = str(exc)
+                        except Exception as exc:
+                            last_error = f"Error tak terduga: {exc}"
 
-                if idx < len(rules) - 1:
-                    await asyncio.sleep(random.uniform(3.0, 6.0))
+                        if network_fetches > 0 and idx < len(rules) - 1:
+                            await asyncio.sleep(random.uniform(4.5, 8.0))
+            except SessionMissingError as exc:
+                last_error = str(exc)
+                db.set_status(state="needs_session", message=last_error)
+                blocked = True
 
             if not blocked:
                 cur_status = db.get_status()
@@ -388,7 +416,10 @@ async def monitor_loop() -> None:
             if not latest_settings["monitor_enabled"]:
                 await _wait_for_wake(60.0)
             else:
-                delay = latest_settings["poll_interval_sec"] + random.uniform(
+                unique_queries = max(1, len(cycle_cache))
+                adaptive_min = unique_queries * 15
+                base_delay = max(latest_settings["poll_interval_sec"], adaptive_min)
+                delay = base_delay + random.uniform(
                     0.0, float(latest_settings["jitter_sec"])
                 )
                 await _wait_for_wake(delay)
@@ -445,6 +476,7 @@ class RuleCreateBody(BaseModel):
     detect_spec: bool = False
     detect_sale: bool = False
     min_matches: int = Field(default=1, ge=1, le=10)
+    indonesian_only: bool = False
 
 
 class RulePatchBody(BaseModel):
@@ -452,7 +484,7 @@ class RulePatchBody(BaseModel):
 
 
 class SessionUploadBody(BaseModel):
-    storage_state: dict[str, Any] | str
+    storage_state: dict[str, Any] | list[Any] | str
 
 
 class SimulateBody(BaseModel):
@@ -577,10 +609,33 @@ def create_rule(body: RuleCreateBody) -> dict[str, Any]:
             detect_spec=body.detect_spec,
             detect_sale=body.detect_sale,
             min_matches=body.min_matches,
+            indonesian_only=body.indonesian_only,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"rule": rule}
+
+
+@app.put("/api/rules/{rule_id}", dependencies=[Depends(require_auth)])
+def update_rule(rule_id: int, body: RuleCreateBody) -> dict[str, Any]:
+    try:
+        rule = db.update_rule(
+            rule_id=rule_id,
+            query=body.query,
+            include_keywords=body.include_keywords,
+            exclude_keywords=body.exclude_keywords,
+            require_link=body.require_link,
+            detect_price=body.detect_price,
+            detect_spec=body.detect_spec,
+            detect_sale=body.detect_sale,
+            min_matches=body.min_matches,
+            indonesian_only=body.indonesian_only,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not rule:
+        raise HTTPException(status_code=404, detail="Rule tidak ditemukan.")
+    return {"ok": True, "rule": rule}
 
 
 @app.patch("/api/rules/{rule_id}", dependencies=[Depends(require_auth)])
@@ -608,6 +663,77 @@ def clear_alerts() -> dict[str, Any]:
     return {"ok": True}
 
 
+_SAMESITE_MAP = {
+    "lax": "Lax",
+    "strict": "Strict",
+    "none": "None",
+    "no_restriction": "None",
+}
+
+
+def _normalize_session_state(parsed: Any) -> dict[str, Any]:
+    """Accept Playwright storage_state dict or raw Cookie-Editor JSON array."""
+    if isinstance(parsed, list):
+        raw_cookies = parsed
+        origins: list[Any] = []
+    elif isinstance(parsed, dict):
+        raw_cookies = parsed.get("cookies")
+        origins = parsed.get("origins") if isinstance(parsed.get("origins"), list) else []
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Session harus berupa JSON object Playwright atau array Cookie-Editor.",
+        )
+
+    if not isinstance(raw_cookies, list) or not all(isinstance(c, dict) for c in raw_cookies):
+        raise HTTPException(
+            status_code=400,
+            detail="Field 'cookies' harus berupa daftar cookie yang valid.",
+        )
+
+    normalized_cookies: list[dict[str, Any]] = []
+    for c in raw_cookies:
+        name = str(c.get("name") or "").strip()
+        value = c.get("value")
+        if not name or value is None:
+            continue
+        ss_raw = str(c.get("sameSite") or "").strip().lower()
+        same_site = _SAMESITE_MAP.get(ss_raw, "Lax")
+        expires = c.get("expires")
+        if expires is None:
+            if c.get("session"):
+                expires = -1
+            elif c.get("expirationDate") is not None:
+                try:
+                    expires = float(c["expirationDate"])
+                except (TypeError, ValueError):
+                    expires = -1
+            else:
+                expires = -1
+        normalized_cookies.append(
+            {
+                "name": name,
+                "value": str(value),
+                "domain": str(c.get("domain") or ".threads.com"),
+                "path": str(c.get("path") or "/"),
+                "expires": expires,
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure": bool(c.get("secure", True)),
+                "sameSite": same_site,
+            }
+        )
+
+    if not normalized_cookies:
+        raise HTTPException(status_code=400, detail="Daftar cookie kosong.")
+    if not any(c["name"] == "sessionid" and c["value"] for c in normalized_cookies):
+        raise HTTPException(
+            status_code=400,
+            detail="Cookie 'sessionid' tidak ditemukan. Pastikan sudah login ke threads.com sebelum export.",
+        )
+
+    return {"cookies": normalized_cookies, "origins": origins}
+
+
 @app.post("/api/session", dependencies=[Depends(require_auth)])
 def upload_session(body: SessionUploadBody) -> dict[str, Any]:
     raw_state = body.storage_state
@@ -621,16 +747,8 @@ def upload_session(body: SessionUploadBody) -> dict[str, Any]:
     else:
         parsed = raw_state
 
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="Session harus berupa JSON object.")
-    cookies = parsed.get("cookies")
-    if not isinstance(cookies, list) or not all(isinstance(c, dict) for c in cookies):
-        raise HTTPException(
-            status_code=400,
-            detail="Field 'cookies' harus berupa daftar cookie Playwright yang valid.",
-        )
-
-    serialized = json.dumps(parsed)
+    normalized = _normalize_session_state(parsed)
+    serialized = json.dumps(normalized)
     if len(serialized.encode("utf-8")) > MAX_SESSION_BYTES:
         raise HTTPException(status_code=400, detail="Ukuran session JSON melebihi 2 MB.")
 
@@ -640,7 +758,7 @@ def upload_session(body: SessionUploadBody) -> dict[str, Any]:
     os.replace(tmp_path, SESSION_FILE)
     _chmod_600_if_posix(SESSION_FILE)
 
-    return {"ok": True, "cookies_count": len(cookies)}
+    return {"ok": True, "cookies_count": len(normalized["cookies"])}
 
 
 @app.delete("/api/session", dependencies=[Depends(require_auth)])

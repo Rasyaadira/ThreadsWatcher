@@ -276,6 +276,37 @@ class TestMatcher(unittest.TestCase):
         self.assertTrue(res_u["matched"])
         self.assertEqual(res_u["signals"], ['24"', "144hz"])
 
+    def test_indonesian_only_filter(self) -> None:
+        rule_id = {
+            "query": "monitor",
+            "include_keywords": "@harga, @satuan, @spek, mulus, bagus, minus",
+            "exclude_keywords": "wtb, dicari",
+            "require_link": False,
+            "indonesian_only": True,
+            "min_matches": 2,
+        }
+        # Indonesian posts (including mixed tech terms + UI boilerplate lines) must pass
+        for text in (
+            'zidan113\nLapak Second\n2h\nWTS Monitor LG 24" 24GN650-B 144Hz\n1jt\nFisik bagus, semua port aman',
+            'edwinfdlh\nSetup Inspiration\n4h\nWTS monitor DELL S2421 24" fHD 1080p 75hz\nMonitor buat kerja\n1jt\nLok curug',
+            "syarifyahyaaa\nPC Gaming\n4h\nWTS!!! SSD M2 TRANSCEND 512GB 112S\nPemakaian baru 6 bulan\nHarga 2.100k",
+            "lowalt.fpv\n2h\nJual apple iMac M1 8/256gb 8-core GPU\nfull set\nMinus Lcd Ya. JKT BARAT",
+        ):
+            self.assertTrue(matcher.is_indonesian_text(text), f"Expected Indonesian: {text!r}")
+            res = matcher.evaluate_rule({"text": text}, rule_id, max_post_age_min=0)
+            self.assertTrue(res["matched"], f"Expected Indonesian post to match: {text!r} ({res})")
+
+        # English, Malaysian (RM / Cheras), Spanish, and Japanese posts must be rejected as non_indonesian
+        for foreign in (
+            'Selling LG 24" 144Hz IPS gaming monitor $120 pickup only',
+            'WTS Monitor PRISM+ x270 144Hz 2k resolution RM500 area cheras whatsapp 0146439393',
+            'Vendo monitor gaming 24" 144Hz por 150 euros muy buen estado',
+            'モニター 24" 144Hz 売ります',
+        ):
+            res = matcher.evaluate_rule({"text": foreign}, rule_id, max_post_age_min=0)
+            self.assertFalse(res["matched"], f"Expected foreign post rejected: {foreign!r}")
+            self.assertEqual(res["reason"], "non_indonesian")
+
 
 class TestDatabase(unittest.TestCase):
     def test_settings_token_preservation_and_clamping(self) -> None:
@@ -456,8 +487,37 @@ class TestScraperHelpers(unittest.TestCase):
         self.assertIsNotNone(
             scraper.detect_auth_wall("https://www.threads.com/search", "Please Log in to Threads to continue")
         )
+        self.assertIsNotNone(
+            scraper.detect_auth_wall("https://www.threads.com/", "Home\nLog in or sign up for Threads")
+        )
+        self.assertIsNotNone(
+            scraper.detect_auth_wall("https://www.threads.com/", "Join Threads to share thoughts")
+        )
+        self.assertIsNotNone(
+            scraper.detect_auth_wall(
+                "https://www.threads.com/search?q=monitor&serp_type=default",
+                "Recent posts",
+                expected_search=True,
+            )
+        )
+        self.assertIsNotNone(
+            scraper.detect_auth_wall(
+                "https://www.threads.com/search?q=monitor&serp_type=default&filter=recent",
+                "Recent posts",
+                expected_search=True,
+                has_session_cookie=False,
+            )
+        )
+        self.assertIsNotNone(
+            scraper._detect_transient_error("Something went wrong, please try again later.")
+        )
         self.assertIsNone(
-            scraper.detect_auth_wall("https://www.threads.com/search?q=referal&filter=recent", "Recent posts")
+            scraper.detect_auth_wall(
+                "https://www.threads.com/search?q=referal&filter=recent",
+                "Recent posts",
+                expected_search=True,
+                has_session_cookie=True,
+            )
         )
 
     def test_normalize_raw_posts(self) -> None:
@@ -470,6 +530,7 @@ class TestScraperHelpers(unittest.TestCase):
                     "https://www.threads.com/@alice",
                     "https://s.id/abc",
                     "https://s.id/abc",
+                    "https://l.threads.com/?u=https%3A%2F%2Fclaude.ai%2Freferral%2Fxyz&e=1",
                 ],
             },
             {
@@ -486,7 +547,10 @@ class TestScraperHelpers(unittest.TestCase):
         self.assertEqual(posts[0]["post_id"], "ABC123")
         self.assertEqual(posts[0]["author"], "alice")
         self.assertEqual(posts[0]["url"], "https://www.threads.com/@alice/post/ABC123")
-        self.assertEqual(posts[0]["external_links"], ["https://s.id/abc"])
+        self.assertEqual(
+            posts[0]["external_links"],
+            ["https://s.id/abc", "https://claude.ai/referral/xyz"],
+        )
 
     def test_find_chromium_executable_env(self) -> None:
         with tempfile.NamedTemporaryFile(delete=False) as tf:
@@ -496,6 +560,22 @@ class TestScraperHelpers(unittest.TestCase):
                 self.assertEqual(scraper.find_chromium_executable(), fake_bin)
         finally:
             os.unlink(fake_bin)
+
+    def test_desktop_user_agent_and_chromium_args(self) -> None:
+        ua = scraper._build_desktop_user_agent("158.0.8127.88")
+        self.assertIn("Chrome/158.0.0.0", ua)
+        self.assertNotIn("HeadlessChrome", ua)
+
+        ua_fallback = scraper._build_desktop_user_agent(None)
+        self.assertIn("Chrome/", ua_fallback)
+        self.assertNotIn("HeadlessChrome", ua_fallback)
+
+        self.assertIn("--disable-blink-features=AutomationControlled", scraper._CHROMIUM_ARGS)
+        blink_args = [a for a in scraper._CHROMIUM_ARGS if a.startswith("--blink-settings=")]
+        self.assertEqual(len(blink_args), 1)
+        self.assertNotIn("imagesEnabled=false", blink_args[0])
+        self.assertIn("primaryHoverType=2", blink_args[0])
+        self.assertIn("primaryPointerType=4", blink_args[0])
 
 
 def _find_free_port() -> int:
@@ -619,6 +699,35 @@ class TestAppIntegration(unittest.TestCase):
                     req("POST", "/api/session", {"storage_state": {"origins": []}})
                 self.assertEqual(ctx.exception.code, 400)
 
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    req("POST", "/api/session", {"storage_state": [{"name": "csrftoken", "value": "x"}]})
+                self.assertEqual(ctx.exception.code, 400)
+
+                status, ce_raw = req(
+                    "POST",
+                    "/api/session",
+                    {
+                        "storage_state": [
+                            {
+                                "name": "sessionid",
+                                "value": "abc",
+                                "domain": ".threads.com",
+                                "sameSite": "no_restriction",
+                                "expirationDate": 1827460950.5,
+                            },
+                            {
+                                "name": "csrftoken",
+                                "value": "xyz",
+                                "domain": ".threads.com",
+                                "sameSite": None,
+                                "session": True,
+                            },
+                        ]
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(ce_raw)["cookies_count"], 2)
+
                 status, sess_raw = req(
                     "POST",
                     "/api/session",
@@ -689,6 +798,47 @@ class TestAppIntegration(unittest.TestCase):
                 self.assertTrue(sim_smart["matched"])
                 self.assertIn("144hz", sim_smart["signals"])
                 self.assertIn("1.3jt", sim_smart["signals"])
+
+                # Update rule via PUT /api/rules/{id}
+                status, upd_raw = req(
+                    "PUT",
+                    f"/api/rules/{smart_rule['id']}",
+                    {
+                        "query": "monitor, vga",
+                        "include_keywords": "@harga, @satuan",
+                        "exclude_keywords": "wtb, *rusak*",
+                        "require_link": True,
+                        "indonesian_only": True,
+                        "min_matches": 2,
+                    },
+                )
+                self.assertEqual(status, 200)
+                upd_rule = json.loads(upd_raw)["rule"]
+                self.assertEqual(upd_rule["query"], "monitor, vga")
+                self.assertEqual(upd_rule["include_keywords"], "@harga, @satuan")
+                self.assertTrue(upd_rule["require_link"])
+                self.assertTrue(upd_rule["indonesian_only"])
+                self.assertEqual(upd_rule["min_matches"], 2)
+
+                status, sim_en_raw = req(
+                    "POST",
+                    "/api/simulate",
+                    {
+                        "author": "en_seller",
+                        "text": 'Selling monitor 24" 144Hz for $120 https://example.com',
+                        "url": "https://www.threads.com/@en_seller/post/EN1",
+                        "rule_id": smart_rule["id"],
+                        "send_telegram": False,
+                    },
+                )
+                self.assertEqual(status, 200)
+                sim_en = json.loads(sim_en_raw)
+                self.assertFalse(sim_en["matched"])
+                self.assertEqual(sim_en["reason"], "non_indonesian")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    req("PUT", "/api/rules/99999", {"query": "missing"})
+                self.assertEqual(ctx.exception.code, 404)
 
                 status, _ = req("DELETE", f"/api/rules/{smart_rule['id']}")
                 self.assertEqual(status, 200)
@@ -883,6 +1033,7 @@ class TestAppIntegration(unittest.TestCase):
                         return None
 
                     with patch.object(app_mod.asyncio, "sleep", side_effect=no_sleep):
+                        cycle_cache: dict[str, list[dict]] = {}
                         res = asyncio.run(
                             app_mod.process_rule_scan(
                                 database,
@@ -891,11 +1042,26 @@ class TestAppIntegration(unittest.TestCase):
                                 temp_path / "session.json",
                                 fetch_fn=fake_fetch,
                                 notify_fn=fake_notify,
+                                cycle_cache=cycle_cache,
+                            )
+                        )
+                        dup_rule = database.create_rule("Monitor")
+                        res_cached = asyncio.run(
+                            app_mod.process_rule_scan(
+                                database,
+                                dup_rule,
+                                settings,
+                                temp_path / "session.json",
+                                fetch_fn=fake_fetch,
+                                notify_fn=fake_notify,
+                                cycle_cache=cycle_cache,
                             )
                         )
 
                     self.assertEqual(queried, ["monitor", "vga"])
                     self.assertEqual(res["matched"], 2)
+                    self.assertEqual(res["network_fetches"], 2)
+                    self.assertEqual(res_cached["network_fetches"], 0)
                     self.assertEqual(len(sent_messages), 2)
                     self.assertIn("Match Keyword:</b> monitor", sent_messages[0])
                     self.assertIn("Match Keyword:</b> vga", sent_messages[1])
