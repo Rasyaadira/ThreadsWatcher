@@ -1,0 +1,16 @@
+services:
+  threads-alert:
+    build: .
+    container_name: threads-alert
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:2214:2214"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+      CHROMIUM_PATH: /usr/bin/chromium
+      CHROMIUM_FLAGS: --no-sandbox
+    volumes:
+      - ./data:/app/data
