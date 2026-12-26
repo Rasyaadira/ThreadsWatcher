@@ -156,6 +156,16 @@ def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_INTER_QUERY_SLEEP_RANGE = (0.5, 1.0)
+
+
+def _next_poll_delay(settings: dict[str, Any], elapsed_sec: float) -> float:
+    """Return wait so cycles start about poll_interval_sec apart, plus jitter."""
+    base = float(settings["poll_interval_sec"])
+    jitter = random.uniform(0.0, float(settings["jitter_sec"]))
+    return max(0.0, base - max(0.0, elapsed_sec)) + jitter
+
+
 def _split_rule_queries(raw_query: str) -> list[str]:
     """Split a rule's query string on commas/newlines while keeping unique order."""
     seen: set[str] = set()
@@ -284,7 +294,7 @@ async def process_rule_scan(
             )
 
         if not used_cache and q_idx < len(sub_queries) - 1:
-            await asyncio.sleep(random.uniform(4.5, 8.0))
+            await asyncio.sleep(random.uniform(*_INTER_QUERY_SLEEP_RANGE))
 
     if is_first_seed and any_success and rule.get("id") is not None:
         database.mark_rule_seeded(int(rule["id"]))
@@ -351,6 +361,7 @@ async def monitor_loop() -> None:
             total_matched = 0
             cycle_cache: dict[str, list[dict[str, Any]]] = {}
 
+            cycle_started = time.monotonic()
             try:
                 async with threads_browser_session(SESSION_FILE) as browser_ctx:
                     for idx, rule in enumerate(rules):
@@ -380,7 +391,7 @@ async def monitor_loop() -> None:
                             last_error = f"Error tak terduga: {exc}"
 
                         if network_fetches > 0 and idx < len(rules) - 1:
-                            await asyncio.sleep(random.uniform(4.5, 8.0))
+                            await asyncio.sleep(random.uniform(*_INTER_QUERY_SLEEP_RANGE))
             except SessionMissingError as exc:
                 last_error = str(exc)
                 db.set_status(state="needs_session", message=last_error)
@@ -416,12 +427,8 @@ async def monitor_loop() -> None:
             if not latest_settings["monitor_enabled"]:
                 await _wait_for_wake(60.0)
             else:
-                unique_queries = max(1, len(cycle_cache))
-                adaptive_min = unique_queries * 15
-                base_delay = max(latest_settings["poll_interval_sec"], adaptive_min)
-                delay = base_delay + random.uniform(
-                    0.0, float(latest_settings["jitter_sec"])
-                )
+                elapsed = time.monotonic() - cycle_started
+                delay = _next_poll_delay(latest_settings, elapsed)
                 await _wait_for_wake(delay)
         except asyncio.CancelledError:
             raise

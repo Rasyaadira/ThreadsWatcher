@@ -20,8 +20,8 @@ DEFAULT_STATUS: dict[str, Any] = {
 DEFAULT_SETTINGS: dict[str, str] = {
     "telegram_bot_token": "",
     "telegram_chat_id": "",
-    "poll_interval_sec": "90",
-    "jitter_sec": "30",
+    "poll_interval_sec": "60",
+    "jitter_sec": "0",
     "max_post_age_min": "30",
     "monitor_enabled": "0",
     "status_json": json.dumps(DEFAULT_STATUS),
@@ -143,8 +143,8 @@ class Database:
         return {
             "telegram_bot_token": raw.get("telegram_bot_token", ""),
             "telegram_chat_id": raw.get("telegram_chat_id", ""),
-            "poll_interval_sec": _clamp_int(raw.get("poll_interval_sec"), 90, 45),
-            "jitter_sec": _clamp_int(raw.get("jitter_sec"), 30, 0, 300),
+            "poll_interval_sec": _clamp_int(raw.get("poll_interval_sec"), 60, 45),
+            "jitter_sec": _clamp_int(raw.get("jitter_sec"), 0, 0, 300),
             "max_post_age_min": _clamp_int(raw.get("max_post_age_min"), 30, 0, 1440),
             "monitor_enabled": raw.get("monitor_enabled", "0") == "1",
         }
@@ -169,12 +169,12 @@ class Database:
 
         if "poll_interval_sec" in updates:
             to_write["poll_interval_sec"] = str(
-                _clamp_int(updates["poll_interval_sec"], 90, 45)
+                _clamp_int(updates["poll_interval_sec"], 60, 45)
             )
 
         if "jitter_sec" in updates:
             to_write["jitter_sec"] = str(
-                _clamp_int(updates["jitter_sec"], 30, 0, 300)
+                _clamp_int(updates["jitter_sec"], 0, 0, 300)
             )
 
         if "max_post_age_min" in updates:

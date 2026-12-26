@@ -983,7 +983,7 @@
                 <div class="clean-row">
                   <div class="row-main">
                     <div class="row-title">Interval & Jitter</div>
-                    <div id="sysInterval" class="row-sub">90s + acak 30s</div>
+                    <div id="sysInterval" class="row-sub">60s + acak 0s</div>
                   </div>
                   <span class="pill blue">Polling</span>
                 </div>
@@ -1166,11 +1166,11 @@
                 <div class="form-row">
                   <div>
                     <label for="pollInterval">Interval Cek (detik, min 45)</label>
-                    <input id="pollInterval" type="number" min="45" value="90">
+                    <input id="pollInterval" type="number" min="45" value="60">
                   </div>
                   <div>
                     <label for="jitterSec">Jeda Acak (detik)</label>
-                    <input id="jitterSec" type="number" min="0" max="300" value="30">
+                    <input id="jitterSec" type="number" min="0" max="300" value="0">
                   </div>
                   <div>
                     <label for="maxAgeMin">Maks Umur (menit, 0=semua)</label>
@@ -1429,14 +1429,14 @@
     async function loadSettings() {
       const s = await api("/api/settings");
       $("tgChatId").value = s.telegram_chat_id || "";
-      $("pollInterval").value = s.poll_interval_sec ?? 90;
-      $("jitterSec").value = s.jitter_sec ?? 30;
+      $("pollInterval").value = s.poll_interval_sec ?? 60;
+      $("jitterSec").value = s.jitter_sec ?? 0;
       $("maxAgeMin").value = s.max_post_age_min ?? 30;
       $("tgToken").value = "";
       $("tgTokenHint").textContent = s.telegram_configured
         ? "(tersimpan: " + s.telegram_bot_token_masked + ")"
         : "(belum diatur)";
-      $("sysInterval").textContent = (s.poll_interval_sec ?? 90) + "s + acak " + (s.jitter_sec ?? 30) + "s";
+      $("sysInterval").textContent = (s.poll_interval_sec ?? 60) + "s + acak " + (s.jitter_sec ?? 0) + "s";
       $("sysMaxAge").textContent = (s.max_post_age_min ?? 30) === 0
         ? "Tanpa batas umur"
         : (s.max_post_age_min + " menit terakhir");
